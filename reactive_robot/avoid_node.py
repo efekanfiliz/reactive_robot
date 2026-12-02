@@ -163,6 +163,6 @@ def main(args=None):
             node.destroy_node()
             rclpy.shutdown()
 
-
+""""Only run main() if this file is the main program being executed, not if it's being borrowed by another file.""""
 if __name__ == "__main__":
     main()
