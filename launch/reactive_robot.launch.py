@@ -17,7 +17,6 @@ def generate_launch_description():
         ),
         launch_arguments={
             "gui": "true",
-            
         }.items(),
     )
 
@@ -28,11 +27,12 @@ def generate_launch_description():
         name="reactive_obstacle_avoider",
         output="screen",
         parameters=[{
-            "max_linear_speed": 0.22,
-            "min_linear_speed": 0.06,
-            "max_angular_speed": 1.2,
-            "safe_distance": 1.25,
-            "danger_distance": 0.45,
+            "use_sim_time": True,
+            "max_linear_speed": 0.36,
+            "min_linear_speed": 0.10,
+            "max_angular_speed": 1.1,
+            "safe_distance": 1.60,
+            "danger_distance": 0.38,
             "run_duration": 60.0,
         }],
     )
@@ -47,3 +47,4 @@ def generate_launch_description():
         sim_launch,
         delayed_avoid_node,
     ])
+
