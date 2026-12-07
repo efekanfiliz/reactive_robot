@@ -13,11 +13,11 @@ class ReactiveObstacleAvoider(Node):
         super().__init__("reactive_obstacle_avoider")
 
         # reactive_robot.launch.py dosyasından çekilecek hız ve mesafe parametrelerini tanımla
-        self.declare_parameter("max_linear_speed", 0.22)
-        self.declare_parameter("min_linear_speed", 0.06)
-        self.declare_parameter("max_angular_speed", 1.2)
-        self.declare_parameter("safe_distance", 1.25)
-        self.declare_parameter("danger_distance", 0.45)
+        self.declare_parameter("max_linear_speed", 0.36)
+        self.declare_parameter("min_linear_speed", 0.10)
+        self.declare_parameter("max_angular_speed", 1.1)
+        self.declare_parameter("safe_distance", 1.60)
+        self.declare_parameter("danger_distance", 0.38)
         self.declare_parameter("run_duration", 60.0)
 
         # Launch dosyasından gelen parametre değerlerini değişkenlere ata
@@ -39,76 +39,119 @@ class ReactiveObstacleAvoider(Node):
         # 60 saniye dolduğunda Gazebo ortamındaki sun ışığını silmek için servis istemcisi
         self.delete_client = self.create_client(DeleteEntity, "/delete_entity")
 
-        # Terminal loglarının yalnızca hareket durumu değiştiğinde basılması için durum takibi
+        # Yumuşak hız geçişi, durum log takibi ve simülasyon süresi başlangıç değişkenleri
+        self.prev_lin = 0.0
+        self.prev_ang = 0.0
+        self.prev_target = 0.0
         self.current_state = None
         self.is_finished = False
+        self.start_time_ns = None
 
-        # 60 saniyelik görev süresini ölçen zamanlayıcı (timer)
-        self.shutdown_timer = self.create_timer(
-            self.run_duration, self.time_limit_callback
-        )
+        # Simülasyon saatini takip ederek tam 60 saniye sonunda görevi sonlandıran zamanlayıcı
+        self.shutdown_timer = self.create_timer(0.1, self.check_time_limit)
         self.get_logger().info("Reactive Obstacle Avoider started. Moving for 60 seconds.")
 
-    def clean_ranges(self, raw_slice, range_max):
-        """Geçersiz (inf/nan) lazer ölçümlerini maksimum menzille değiştirir ve en yakın mesafeyi döndürür."""
-        valid = [
-            r if (not math.isnan(r) and not math.isinf(r) and r > 0.05) else range_max
+    def clean_ranges(self, raw_slice, cap=3.2):
+        """Geçersiz (inf/nan) lazer ölçümlerini üst sınırla değiştirir ve temiz listeyi döndürür."""
+        return [
+            min(r, cap) if (not math.isnan(r) and not math.isinf(r) and r > 0.12) else cap
             for r in raw_slice
         ]
-        return min(valid) if valid else range_max
 
     def scan_callback(self, msg):
-        """LaserScan bölgelerini analiz ederek orantısal (smooth) hız ve dönüş komutları üretir."""
-        if self.is_finished:
+        """Ön yarım küre LaserScan verisinden en açık koridoru bulup pürüzsüz hız komutları üretir."""
+        if self.is_finished or not msg.ranges:
+            return
+
+        # Simülasyon zamanı (/clock) geldiğinde 60 saniyelik başlangıç anını kaydet
+        now_ns = self.get_clock().now().nanoseconds
+        if self.start_time_ns is None:
+            if now_ns <= 0:
+                return
+            self.start_time_ns = now_ns
+        elif (now_ns - self.start_time_ns) * 1e-9 >= self.run_duration:
+            self.time_limit_callback()
             return
 
         n = len(msg.ranges)
-        if n == 0:
-            return
+        q = n // 4
+        # Ön yarım küreyi sağdan (-90°) sola (+90°) sıralı şekilde birleştir ve temizle
+        forward = self.clean_ranges(list(msg.ranges[n - q:n]) + list(msg.ranges[0:q]))
+        m = len(forward)
+        angles = [math.radians(-90.0 + 180.0 * i / max(m - 1, 1)) for i in range(m)]
 
-        # 360 derecelik lazer verisini ön, sol ve sağ algılama konilerine böl
-        front = list(msg.ranges[0:int(n * 0.10)]) + list(msg.ranges[int(n * 0.90):n])
-        left = list(msg.ranges[int(n * 0.10):int(n * 0.30)])
-        right = list(msg.ranges[int(n * 0.70):int(n * 0.90)])
+        # Köşelere sürtmemek için ani mesafe sıçramalarında yakın engeli robot genişliğince yay
+        safe = list(forward)
+        step = math.pi / max(m - 1, 1)
+        for i in range(m - 1):
+            if abs(forward[i + 1] - forward[i]) > 0.22:
+                closer = min(forward[i], forward[i + 1])
+                pad = max(1, int(math.ceil(math.atan2(0.28, closer) / step)))
+                lo, hi = (i + 1, min(m, i + 1 + pad)) if forward[i + 1] > forward[i] else (max(0, i - pad + 1), i + 1)
+                for k in range(lo, hi):
+                    safe[k] = min(safe[k], closer)
 
-        # Her bölgedeki en yakın engel mesafesini hesapla
-        f_min = self.clean_ranges(front, msg.range_max)
-        l_min = self.clean_ranges(left, msg.range_max)
-        r_min = self.clean_ranges(right, msg.range_max)
+        # Geniş açık geçidi bulmak için pencere ortalaması + yön kararlılığı skoru hesapla
+        hw = max(1, m // 24)
+        best_i = max(
+            range(m),
+            key=lambda i: (
+                (0.65 * sum(safe[max(0, i - hw):min(m, i + hw + 1)]) / (min(m, i + hw + 1) - max(0, i - hw))
+                 + 0.35 * min(safe[max(0, i - hw):min(m, i + hw + 1)]))
+                * (1.0 - 0.18 * abs(angles[i]) / (math.pi * 0.5))
+                + 0.12 * math.exp(-((angles[i] - self.prev_target) ** 2) / 0.18)
+            ),
+        )
+        self.prev_target = angles[best_i]
+
+        # Ön dar koni (±22°) ve yan güvenlik mesafelerini hesapla
+        f_min = min(r for a, r in zip(angles, forward) if abs(a) <= 0.38)
+        l_min = min(r for a, r in zip(angles, forward) if a >= 0.66)
+        r_min = min(r for a, r in zip(angles, forward) if a <= -0.66)
+
+        # Yan duvara fazla yaklaşılırsa karşı yöne yumuşak itme ekle
+        side_push = (1.2 * (0.36 - r_min) / 0.36 if r_min < 0.36 else 0.0) - (
+            1.2 * (0.36 - l_min) / 0.36 if l_min < 0.36 else 0.0
+        )
+        raw_ang = max(-self.max_ang, min(self.max_ang, 1.35 * self.prev_target + side_push))
+
+        # Ön mesafeye ve dönüş şiddetine göre ileri hızı orantısal olarak ayarla
+        closeness = max(0.0, min(1.0, (f_min - self.danger_dist) / (self.safe_dist - self.danger_dist)))
+        turn_scale = max(0.35, 1.0 - 0.55 * abs(raw_ang) / self.max_ang)
+        if f_min < 0.26:
+            raw_lin = 0.03
+            raw_ang = self.max_ang if l_min >= r_min else -self.max_ang
+        else:
+            raw_lin = self.min_lin + closeness * turn_scale * (self.max_lin - self.min_lin)
+
+        # Üstel yumuşatma ile ani sarsıntı ve salınımları engelle
+        self.prev_lin = 0.35 * raw_lin + 0.65 * self.prev_lin
+        self.prev_ang = 0.35 * raw_ang + 0.65 * self.prev_ang
 
         cmd = Twist()
+        cmd.linear.x = float(self.prev_lin)
+        cmd.angular.z = float(self.prev_ang)
+        self.cmd_pub.publish(cmd)
 
-        # Ön ve yan koridorlar yeterince açıksa maksimum hızda düz ilerle
-        if f_min >= self.safe_dist and l_min >= 0.55 and r_min >= 0.55:
-            cmd.linear.x = self.max_lin
-            cmd.angular.z = 0.0
+        # Hareket durumu anlamlı şekilde değiştiğinde terminalde bilgi mesajı göster
+        if self.prev_ang > 0.20:
+            state = "Started rotating left."
+        elif self.prev_ang < -0.20:
+            state = "Started rotating right."
+        elif abs(self.prev_ang) < 0.12:
             state = "Moving straight."
         else:
-            # Engele yaklaştıkça ileri hızı orantısal olarak düşür (durduğu yerde dönmesini engelle)
-            closeness = max(
-                0.0,
-                min(1.0, (f_min - self.danger_dist) / (self.safe_dist - self.danger_dist)),
-            )
-            cmd.linear.x = self.min_lin + closeness * (self.max_lin - self.min_lin)
+            state = self.current_state or "Moving straight."
 
-            # Engele yaklaştıkça dönüş hızını orantısal olarak artır
-            turn = 0.35 + (1.0 - closeness) * (self.max_ang - 0.35)
-
-            # Sol veya sağ taraftan hangisi daha boşsa o yöne doğru manevra yap
-            if l_min >= r_min:
-                cmd.angular.z = turn
-                state = "Started rotating left."
-            else:
-                cmd.angular.z = -turn
-                state = "Started rotating right."
-
-        # Hareket durumu her değiştiğinde terminalde bilgi mesajı göster
         if state != self.current_state:
             self.current_state = state
             self.get_logger().info(state)
 
-        # Hesaplanan hız komutunu robota gönder
-        self.cmd_pub.publish(cmd)
+    def check_time_limit(self):
+        """60 saniyelik simülasyon süresi dolduğunda durdurma fonksiyonunu tetikler."""
+        if not self.is_finished and self.start_time_ns is not None:
+            if (self.get_clock().now().nanoseconds - self.start_time_ns) * 1e-9 >= self.run_duration:
+                self.time_limit_callback()
 
     def time_limit_callback(self):
         """60. saniyede robotu durdurur, /scan aboneliğini kapatır, sun ışığını siler ve düğümü kapatır."""
@@ -163,6 +206,6 @@ def main(args=None):
             node.destroy_node()
             rclpy.shutdown()
 
-""""Only run main() if this file is the main program being executed, not if it's being borrowed by another file.""""
+
 if __name__ == "__main__":
     main()
