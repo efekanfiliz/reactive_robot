@@ -7,4 +7,6 @@ Rviz Kaydı:
 https://github.com/user-attachments/assets/31e2d3ee-1857-45fa-9d98-e7ba7b611d88
 
 
+Yaptığım Değişiklikler ile İlgili Açıklama Dosyası:
+[Kod_Degisiklikleri_Ozeti.pdf](https://github.com/user-attachments/files/36018795/Kod_Degisiklikleri_Ozeti.pdf)
 
